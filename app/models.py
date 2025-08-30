@@ -16,10 +16,12 @@ class User(BaseModel):
     id: UUID
     phone: str
     email: EmailStr
-    channels: list[UserChannel] | None
+    channels: list[UserChannel]
     telegram_connection_id: UUID | None
 
     model_config = ConfigDict(extra="ignore")
+
+    @
 
 
 class Connection(BaseModel):
@@ -43,6 +45,7 @@ class AuthRequest(BaseModel):
     user_id: UUID
     phone: str  # Phone number of the user
     code: str  # Code sent to the user's phone
+    phone_code_hash: str | None = None  # Optional phone code hash
     tfa_password: str | None = None  # Password for 2FA if required
 
     model_config = ConfigDict(extra="ignore")

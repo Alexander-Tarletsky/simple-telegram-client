@@ -10,11 +10,11 @@ from telethon.sessions import StringSession
 from app.config import settings
 from app.dependencies.auth import verify_api_key
 from app.exceptions.exceptions import AuthTelegramException, NotFoundClientException
-from app.models import Connection, AuthRequest, APIResponse
+from app.models import Connection, AuthRequest, APIResponse, User
 from app.security.crypto import decrypt_session, encrypt_session
-from app.services.session import send_encrypted_session
 from app.storage import storage
 from app.utils import send_welcome_message, get_user_info
+from tasks import send_encrypted_session_task
 
 logger = logging.getLogger(__name__)
 
@@ -32,36 +32,28 @@ async def connect(connection: Connection) -> dict:
     # Decrypt the session data
     session_data = decrypt_session(connection.session_data)
 
-    client = TelegramClient(
-        StringSession(session_data),
-        settings.TG_API_ID,
-        settings.TG_API_HASH,
-    )
+    client = get_or_create_tg_client(session_data, user)
 
     storage.add_unauthorized_client(user.id, client)
-    logger.info("Connecting to Telegram for user %s with phone %s", user.id, user.phone)
+    logger.info("Client for user %s has been added to unauthorized clients.", user.id)
+
     await client.connect()
 
     # Check if the client is already authorized
-    if not await client.is_user_authorized():
-        logger.info(
-            "User %s is not authorized. Sending code request to phone %s", user.id, user.phone
-        )
-        await client.send_code_request(user.phone)
+    await check_client_authorized(client, user, force_auth=True)
 
-        raise AuthTelegramException("User is not authorized. Code sent to phone.")
+    # TODO: Perhaps we should check if the user has 2FA enabled here
 
-    # Check the 2FA status by sending a welcome message
-    await check_2fa_status(client, user.id)
-    # TODO: Check if the user has provided a 2FA password
-
-    # Check getting user information
+    # Retrieve user information
     await get_user_info(client, user.id, raise_exc=True)
     logger.info("User: %s is authorized and connected with telegram.", user.id)
 
     # Move the client to the authorized clients storage
     await move_client_to_active(user.id)
     logger.info("User %s is authorized and connected.", user.id)
+
+    # Run the client until disconnected
+    await client_manager.start_monitoring(user.id, connection.user.channels)
 
     # Return a successful response
     return {
@@ -89,6 +81,7 @@ async def authorize_client(auth: AuthRequest) -> dict:
         await client.sign_in(
             phone=auth.phone,
             code=auth.code,  # Code received from the user phone
+            phone_code_hash=auth.phone_code_hash,  # Optional phone code hash
             **tfa_password,
         )
     except SessionPasswordNeededError as e:
@@ -103,13 +96,16 @@ async def authorize_client(auth: AuthRequest) -> dict:
     await get_user_info(client, auth.user_id, raise_exc=True)
     logger.info("User: %s is authorized and connected with telegram.", auth.user_id)
 
-    # Check the 2FA status by sending a welcome message
-    await check_2fa_status(client, auth.user_id)
+    # Send a welcome message to the user
+    await send_welcome_message(client)
     logger.info("Welcome message sent to user %s with phone %s", auth.user_id, auth.phone)
 
     # Move the client to the authorized clients storage
     await move_client_to_active(auth.user_id)
     logger.info("User %s is authorized and connected.", auth.user_id)
+
+    # Run the client until disconnected
+    await client_manager.start_monitoring(auth.user_id, auth.user.channels)
 
     # Return a successful response
     return {
@@ -124,16 +120,17 @@ async def disconnect(user_id: UUID) -> dict:
     """
     Disconnect the client associated with the given user_id.
     """
-    try:
-        client = storage.get_active_client(user_id)
-    except KeyError as e:
-        logger.error("Client with user_id %s not found in active clients.", user_id)
-        raise NotFoundClientException(str(e))
+    # try:
+    #     client = storage.get_active_client(user_id)
+    # except KeyError as e:
+    #     logger.error("Client with user_id %s not found in active clients.", user_id)
+    #     raise NotFoundClientException(str(e))
 
-    await client.disconnect()
+    # await client.disconnect()
 
-    session_data = await client.session.save()
-    await send_encrypted_session(user_id, encrypt_session(session_data))
+
+    # session_data = await client.session.save()
+    await send_encrypted_session_task(str(user_id), encrypt_session(session_data))
     logger.info("Session data for user %s has been sent to the storage service.", user_id)
 
     storage.remove_active_client(user_id)
@@ -144,21 +141,6 @@ async def disconnect(user_id: UUID) -> dict:
         "message": "User %s has been disconnected." % user_id,
         "data": {},
     }
-
-
-async def check_2fa_status(client: TelegramClient, user_id: UUID, raise_exc: bool = False):
-    """
-    Check if the user has 2FA enabled by sending a welcome message.
-    If 2FA is enabled and the user has not provided a password, raise an exception.
-    """
-    try:
-        await send_welcome_message(client)
-    except SessionPasswordNeededError as e:  # This means the user has 2FA enabled
-        logger.info("2FA password required for user %s", str(user_id))
-        # TODO: Check if the user has provided a 2FA password
-        raise e
-    else:
-        logger.info("Welcome message sent successfully to user %s", str(user_id))
 
 
 async def move_client_to_active(user_id: UUID):
@@ -172,3 +154,51 @@ async def move_client_to_active(user_id: UUID):
         raise NotFoundClientException(f"Client with user_id {user_id} not found.")
     else:
         logger.info("Client for user: %s has successfully connected.", user_id)
+
+
+def get_or_create_tg_client(session_data: str, user: User) -> TelegramClient:
+    """
+    Get or create a TelegramClient instance based on the session data.
+    If the client already exists in storage, return it; otherwise, create a new one.
+    """
+    if storage.get_active_client(user.id, raise_exc=False):
+        raise Exception("Client is already active for this user.")
+
+    client = storage.get_unauthorized_client(user.id, raise_exc=False)
+    if client:
+         return client
+
+    return TelegramClient(
+        session=StringSession(session_data),
+        api_id=settings.TG_API_ID,
+        api_hash=settings.TG_API_HASH,
+        base_logger=logging.getLogger("TelegramClient-User-%s" % user.id)
+    )
+
+
+async def check_client_authorized(
+    client: TelegramClient, user: User, force_auth: bool = False,
+) -> bool:
+    """
+    Check if the client is authorized. If the user is not authorized and force_auth is True,
+    send a code request to the user's phone and raise an exception.
+    """
+    if await client.is_user_authorized():
+        logger.info("User %s is already authorized with Telegram.", user.id)
+        return True
+
+    elif force_auth:
+        # If the user is not authorized and force_auth is True
+        logger.info(
+            "User %s is not authorized. Sending code request "
+            "to phone %s", user.id, user.phone
+        )
+        sent_code = await client.send_code_request(user.phone)
+
+        raise AuthTelegramException(
+            "User is not authorized. Code sent to phone.",
+            phone_code_hash=sent_code.phone_code_hash,
+        )
+    else:
+        logger.warning("User %s is not authorized with Telegram.", user.id)
+        return False
